@@ -1,0 +1,26 @@
+# Environment & secrets
+.env
+*.local
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Legacy pre-refactor directory
+app/services/
