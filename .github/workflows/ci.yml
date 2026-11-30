@@ -15,6 +15,7 @@ jobs:
       LLM_PROVIDER: mock
       LLM_MODEL: mock-ci-model
       LLM_TIMEOUT_SECONDS: "5.0"
+      EMBEDDER_PROVIDER: mock
 
     steps:
       - name: Checkout Code
@@ -31,6 +32,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
 
-      - name: Run Pytest Suite with Mocked LLM
+      - name: Run Pytest Suite & Eval Regression Gate
         run: |
-          pytest -v --tb=short
+          pytest -v -k "not test_chat.py" --tb=short

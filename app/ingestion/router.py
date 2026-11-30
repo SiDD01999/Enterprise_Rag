@@ -15,7 +15,7 @@ its DB interactions, and its pipeline logic. Adding a new ingestion strategy
 import time
 from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -28,6 +28,8 @@ from app.db.models import Document, DocumentChunk
 from app.ingestion.chunker import TextChunker
 from app.ingestion.embedder import BaseEmbedder, EmbedderError, get_embedder
 from app.logger import log_event, setup_logger
+from app.perf.cache import response_cache
+from app.perf.queue import IngestJob, job_manager
 
 logger = setup_logger()
 
@@ -197,6 +199,9 @@ async def ingest_document(
     await db.commit()
     await db.refresh(doc)
 
+    # Invalidate tenant's cached RAG answers so new knowledge is visible immediately
+    await response_cache.invalidate_tenant(tenant.client_id)
+
     # ── Step 4: Log & Return ────────────────────────────────────────────────
     latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
     log_event(
@@ -221,6 +226,133 @@ async def ingest_document(
         embedding_model=embedder.model_name,
         latency_ms=latency_ms,
     )
+
+
+async def _run_async_ingestion_job(
+    job_id: str,
+    request: IngestRequest,
+    tenant: Tenant,
+    embedder: BaseEmbedder,
+    db_dep,
+) -> None:
+    """Background worker that chunks, batch-embeds, persists, and invalidates tenant cache."""
+    await job_manager.update_job(job_id, status="processing")
+    try:
+        chunker = TextChunker(
+            chunk_size=request.chunk_size,
+            chunk_overlap=request.chunk_overlap,
+        )
+        chunks = chunker.split(request.text)
+        if not chunks:
+            await job_manager.update_job(
+                job_id, status="failed", error="Text produced no usable chunks."
+            )
+            return
+
+        embeddings = await embedder.embed_batch([c.text for c in chunks])
+
+        async for db in db_dep():
+            doc = Document(
+                tenant_id=tenant.client_id,
+                access_level=request.access_level,
+                title=request.title,
+                source=request.source,
+                total_chunks=len(chunks),
+                embedding_model=embedder.model_name,
+            )
+            db.add(doc)
+            await db.flush()
+
+            for chunk, embedding_vector in zip(chunks, embeddings):
+                db.add(
+                    DocumentChunk(
+                        document_id=doc.id,
+                        tenant_id=tenant.client_id,
+                        access_level=request.access_level,
+                        chunk_index=chunk.index,
+                        text=chunk.text,
+                        start_char=chunk.start_char,
+                        end_char=chunk.end_char,
+                        embedding=embedding_vector,
+                        embedding_model=embedder.model_name,
+                    )
+                )
+            await db.commit()
+            await db.refresh(doc)
+            doc_id = doc.id
+            break
+
+        await response_cache.invalidate_tenant(tenant.client_id)
+        await job_manager.update_job(
+            job_id,
+            status="completed",
+            document_id=doc_id,
+            total_chunks=len(chunks),
+        )
+    except Exception as exc:
+        await job_manager.update_job(job_id, status="failed", error=str(exc))
+
+
+@router.post(
+    "/async",
+    response_model=IngestJob,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue a document for asynchronous background ingestion (202 Accepted)",
+)
+async def ingest_document_async(
+    request: IngestRequest,
+    background_tasks: BackgroundTasks,
+    http_request: Request,
+    tenant: Tenant = Depends(authenticate_and_rate_limit),
+    embedder: BaseEmbedder = Depends(get_embedder_dep),
+):
+    """Returns 202 Accepted + job_id immediately while processing runs in background."""
+    if request.access_level not in tenant.allowed_access_levels:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "FORBIDDEN_ACCESS_LEVEL",
+                "detail": (
+                    f"Role '{tenant.role}' cannot ingest documents with "
+                    f"access_level='{request.access_level}'."
+                ),
+            },
+        )
+
+    job = await job_manager.create_job(tenant_id=tenant.client_id, title=request.title)
+    db_dep = http_request.app.dependency_overrides.get(get_db, get_db)
+    background_tasks.add_task(
+        _run_async_ingestion_job,
+        job.job_id,
+        request,
+        tenant,
+        embedder,
+        db_dep,
+    )
+    return job
+
+
+@router.get(
+    "/jobs/{job_id}",
+    response_model=IngestJob,
+    responses={404: {"description": "Ingestion job not found or forbidden"}},
+    summary="Poll status of an async ingestion job",
+)
+async def get_ingestion_job_status(
+    job_id: str,
+    tenant: Tenant = Depends(authenticate_and_rate_limit),
+):
+    """IDOR-safe lookup of an async ingestion job."""
+    job = await job_manager.get_job(job_id=job_id, tenant_id=tenant.client_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": "JOB_NOT_FOUND",
+                "detail": "Ingestion job does not exist or belongs to another tenant.",
+            },
+        )
+    return job
 
 
 @router.get(

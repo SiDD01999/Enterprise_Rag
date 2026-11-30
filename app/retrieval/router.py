@@ -10,9 +10,9 @@ Endpoints:
 """
 
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +27,8 @@ from app.generation.prompt_builder import QA_WITH_CONTEXT_TEMPLATE
 from app.ingestion.embedder import BaseEmbedder, EmbedderError
 from app.ingestion.router import get_embedder_dep
 from app.logger import log_event, setup_logger
+from app.observability.tracer import RequestTrace, estimate_cost_usd, usage_tracker
+from app.perf.cache import build_cache_key, response_cache
 from app.retrieval.hybrid import HybridChunkResult, hybrid_search
 from app.schemas import ErrorResponse, TokenUsage
 
@@ -80,6 +82,10 @@ class RAGChatResponse(BaseModel):
     valid_citations: List[int] = Field(default_factory=list)
     invalid_citations: List[int] = Field(default_factory=list)
     guardrail_flags: List[str] = Field(default_factory=list)
+    trace_id: Optional[str] = None
+    spans_ms: Dict[str, float] = Field(default_factory=dict)
+    estimated_cost_usd: float = 0.0
+    cache_hit: bool = False
     tokens: TokenUsage
     latency_ms: float
 
@@ -173,6 +179,7 @@ async def retrieve_chunks(
 )
 async def rag_chat(
     request: RAGChatRequest,
+    http_request: Request,
     tenant: Tenant = Depends(authenticate_and_rate_limit),
     db: AsyncSession = Depends(get_db),
     embedder: BaseEmbedder = Depends(get_embedder_dep),
@@ -190,21 +197,56 @@ async def rag_chat(
         )
 
     start_time = time.perf_counter()
+    trace_id = getattr(http_request.state, "trace_id", None)
+    trace = RequestTrace(trace_id=trace_id) if trace_id else RequestTrace()
 
     # 0. Pre-LLM Input Guardrail (blocks prompt injection before spending tokens)
     try:
-        check_input_guardrails(request.question)
+        with trace.span("guardrail.input"):
+            check_input_guardrails(request.question)
     except GuardrailViolation as exc:
         log_event(
             logger,
             level="warning",
             event="guardrail_blocked",
+            trace_id=trace.trace_id,
             client_id=tenant.client_id,
             rule=exc.rule_name,
         )
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content=ErrorResponse(error="GUARDRAIL_BLOCKED", detail=str(exc)).model_dump(),
+        )
+
+    # 0b. Tenant + RBAC-scoped TTL Cache Lookup
+    cache_key = build_cache_key(
+        tenant_id=tenant.client_id,
+        allowed_access_levels=tenant.allowed_access_levels,
+        question=request.question,
+        top_k=request.top_k,
+        strict_grounding=request.strict_grounding,
+        document_id=request.document_id,
+    )
+    with trace.span("cache.lookup"):
+        cached = await response_cache.get(cache_key)
+    if cached is not None:
+        latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        cached_flags = list(cached.get("guardrail_flags", [])) + ["cache_hit"]
+        return RAGChatResponse(
+            answer=cached["answer"],
+            model=cached["model"],
+            sources=[RetrievedChunkOut(**s) for s in cached["sources"]],
+            grounded=cached["grounded"],
+            citations_valid=cached["citations_valid"],
+            valid_citations=cached["valid_citations"],
+            invalid_citations=cached["invalid_citations"],
+            guardrail_flags=cached_flags,
+            trace_id=trace.trace_id,
+            spans_ms=trace.to_dict(),
+            estimated_cost_usd=0.0,
+            cache_hit=True,
+            tokens=TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+            latency_ms=latency_ms,
         )
 
     # 1. Hybrid Retrieval (tenant-isolated + RBAC-filtered)
@@ -217,6 +259,7 @@ async def rag_chat(
             top_k=request.top_k,
             document_id=request.document_id,
             allowed_access_levels=tenant.allowed_access_levels,
+            trace=trace,
         )
     except EmbedderError as exc:
         return JSONResponse(
@@ -227,6 +270,14 @@ async def rag_chat(
     # 2. Short-circuit if 0 relevant chunks found (prevents hallucination at $0 LLM cost)
     if not retrieved:
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        await usage_tracker.record(
+            client_id=tenant.client_id,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            cost_usd=0.0,
+            trace_id=trace.trace_id,
+        )
         return RAGChatResponse(
             answer="Information not available in context.",
             model="none (short-circuit)",
@@ -236,6 +287,9 @@ async def rag_chat(
             valid_citations=[],
             invalid_citations=[],
             guardrail_flags=["empty_context_short_circuit"],
+            trace_id=trace.trace_id,
+            spans_ms=trace.to_dict(),
+            estimated_cost_usd=0.0,
             tokens=TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
             latency_ms=latency_ms,
         )
@@ -253,10 +307,11 @@ async def rag_chat(
 
     # 4. Generate grounded answer
     try:
-        result = await main_module.llm_client.generate(
-            prompt=user_prompt,
-            system_prompt=system_prompt,
-        )
+        with trace.span("generation.llm"):
+            result = await main_module.llm_client.generate(
+                prompt=user_prompt,
+                system_prompt=system_prompt,
+            )
     except LLMTimeoutError as exc:
         return JSONResponse(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
@@ -269,30 +324,47 @@ async def rag_chat(
         )
 
     # 5. Citation Verification + Output PII Redaction
-    grounding = verify_and_clean_citations(
-        answer=result.text,
-        num_sources=len(retrieved),
-        strict_grounding=request.strict_grounding,
+    with trace.span("guardrail.output"):
+        grounding = verify_and_clean_citations(
+            answer=result.text,
+            num_sources=len(retrieved),
+            strict_grounding=request.strict_grounding,
+        )
+        cleaned_answer, guardrail_flags = redact_pii(grounding.answer)
+        if not grounding.citations_valid:
+            guardrail_flags.append("invalid_citations_detected")
+
+    cost_usd = estimate_cost_usd(
+        result.model, result.prompt_tokens, result.completion_tokens
     )
-    cleaned_answer, guardrail_flags = redact_pii(grounding.answer)
-    if not grounding.citations_valid:
-        guardrail_flags.append("invalid_citations_detected")
+    await usage_tracker.record(
+        client_id=tenant.client_id,
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
+        total_tokens=result.total_tokens,
+        cost_usd=cost_usd,
+        trace_id=trace.trace_id,
+    )
 
     latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    spans_ms = trace.to_dict()
     log_event(
         logger,
         level="info",
         event="rag_chat_success",
+        trace_id=trace.trace_id,
         client_id=tenant.client_id,
         sources_count=len(retrieved),
         grounded=grounding.grounded,
         citations_valid=grounding.citations_valid,
         guardrail_flags=guardrail_flags,
+        spans_ms=spans_ms,
+        estimated_cost_usd=cost_usd,
         latency_ms=latency_ms,
         total_tokens=result.total_tokens,
     )
 
-    return RAGChatResponse(
+    response_obj = RAGChatResponse(
         answer=cleaned_answer,
         model=result.model,
         sources=[_to_chunk_out(r) for r in retrieved],
@@ -301,6 +373,10 @@ async def rag_chat(
         valid_citations=grounding.valid_citations,
         invalid_citations=grounding.invalid_citations,
         guardrail_flags=guardrail_flags,
+        trace_id=trace.trace_id,
+        spans_ms=spans_ms,
+        estimated_cost_usd=cost_usd,
+        cache_hit=False,
         tokens=TokenUsage(
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,
@@ -308,3 +384,18 @@ async def rag_chat(
         ),
         latency_ms=latency_ms,
     )
+    await response_cache.set(
+        cache_key,
+        tenant.client_id,
+        {
+            "answer": response_obj.answer,
+            "model": response_obj.model,
+            "sources": [s.model_dump() for s in response_obj.sources],
+            "grounded": response_obj.grounded,
+            "citations_valid": response_obj.citations_valid,
+            "valid_citations": response_obj.valid_citations,
+            "invalid_citations": response_obj.invalid_citations,
+            "guardrail_flags": response_obj.guardrail_flags,
+        },
+    )
+    return response_obj

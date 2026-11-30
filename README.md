@@ -16,11 +16,11 @@ A hands-on, stage-by-stage implementation of production-grade AI engineering. Th
 - [x] **Stage 7**: Hybrid Search: Keyword (BM25) + Vector Search with Reciprocal Rank Fusion (RRF)
 - [x] **Stage 8**: Multi-Tenancy & RBAC: Permission Filters inside SQL/Vector Queries, Leak Testing
 - [x] **Stage 9**: Grounded Answers: Citations, Hallucination Checks, Guardrails
-- [ ] **Stage 10**: Evaluation Harness: Golden Sets, Automated Regression Gates in CI *(Next Topic)*
-- [ ] **Stage 11**: End-to-End Observability: OpenTelemetry Tracing, Per-Stage Latency, Token/Cost Tracking
-- [ ] **Stage 12**: Agentic Tool Execution: Step Budgets, ReAct Loops, Human-in-the-Loop Approval Gates
-- [ ] **Stage 13**: Caching, Async Queues, Load Testing, Bottleneck Profiling
-- [ ] **Stage 14**: Production Dockerization, Cloud Deployment, Interview Playbooks
+- [x] **Stage 10**: Evaluation Harness: Golden Sets, Automated Regression Gates in CI
+- [x] **Stage 11**: End-to-End Observability: OpenTelemetry Tracing, Per-Stage Latency, Token/Cost Tracking
+- [x] **Stage 12**: Agentic Tool Execution: Step Budgets, ReAct Loops, Human-in-the-Loop Approval Gates
+- [x] **Stage 13**: Caching, Async Queues, Load Testing, Bottleneck Profiling
+- [x] **Stage 14**: Production Dockerization, Cloud Deployment, Interview Playbooks *(All 14 Stages Complete!)*
 
 ---
 
@@ -171,6 +171,151 @@ flowchart LR
 1. **Hallucinated Citations**: LLM invents `[9]` when only 3 chunks exist — UI renders broken links or false authority.
 2. **Unconstrained Empty-Context Generation**: Calling the LLM when retrieval returns 0 chunks invites pre-training hallucination (e.g., Air Canada chatbot liability).
 3. **PII Leakage in RAG**: Sensitive emails/SSNs inside ingested internal docs get echoed verbatim to end users without post-generation redaction.
+
+---
+
+### 14. Stage 10: Evaluation Harness & CI Regression Gates (`evals/golden_dataset.json`, `evals/harness.py`)
+* **Decoupled Metrics**: Measures **Retrieval** (`Recall@K`, `MRR`) separately from **Safety & Grounding** (`Guardrail Pass Rate` for injection, RBAC leaks, and empty-context short-circuiting).
+* **Golden Dataset (`evals/golden_dataset.json`)**: Version-controlled corpus + queries + safety traps.
+* **CI Gate (`tests/test_eval_gate.py`)**: Fails GitHub Actions CI automatically if `Recall@3 < 0.85`, `MRR < 0.70`, or `Guardrail Pass Rate < 1.0`.
+
+```mermaid
+flowchart LR
+    GS["Golden Dataset"] --> HAR["Eval Harness"]
+    HAR --> M["Recall@3 + MRR + Safety"]
+    M --> GATE{"Pass Thresholds?"}
+    GATE -->|Yes| OK["CI Green"]
+    GATE -->|No| FAIL["Block Merge"]
+```
+
+**3 Production Failure Modes (Evaluations):**
+1. **Testing Only End-to-End Answers**: Hides whether a failure came from bad chunking/retrieval vs a bad prompt.
+2. **Vibe-Based Manual Testing**: Engineers test 3 favorite prompts, ship, and silently break 40% of exact-code queries.
+3. **Live-API Evals in Every PR**: Calling real paid LLMs on every commit makes CI slow, flaky, and expensive — use deterministic evals on PRs and LLM-as-a-Judge nightly.
+
+---
+
+### 15. Stage 11: End-to-End Observability (`app/observability/`)
+* **Correlation Middleware (`X-Request-ID`)**: Propagates or generates `trace_id` on every HTTP request and returns `X-Request-ID` + `X-Trace-Duration-Ms` headers.
+* **Per-Stage Spans (`RequestTrace.span()`)**: Records `guardrail.input`, `retrieval.embed`, `retrieval.vector`, `retrieval.bm25`, `generation.llm`, and `guardrail.output` durations in ms.
+* **Cost Attribution (`estimate_cost_usd`, `GET /observability/usage`)**: Tracks token and USD spend per tenant.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant MW as Middleware
+    participant RAG as /rag/chat Spans
+    Client->>MW: POST /rag/chat (X-Request-ID)
+    MW->>RAG: guardrail.input -> embed -> vector -> bm25 -> llm -> guardrail.output
+    RAG-->>MW: spans_ms + estimated_cost_usd
+    MW-->>Client: 200 OK + X-Request-ID + X-Trace-Duration-Ms
+```
+
+**3 Production Failure Modes (Observability):**
+1. **Single Total-Latency Number**: Logging only `latency_ms` hides whether embedding, DB, or the LLM caused a 4.8s spike.
+2. **Missing Correlation IDs**: Without `X-Request-ID`, you cannot tie an HTTP 500 or user complaint to the exact span and log lines.
+3. **No Per-Tenant Cost Tracking**: One script hitting `/chat` with huge prompts can burn thousands of dollars before Finance knows which tenant caused it.
+
+---
+
+### 16. Stage 12: Agentic Tool Execution (`app/agents/`)
+* **Risk-Tiered Tool Registry (`tools.py`)**: Read-only tools (`search_docs`, `get_usage_stats`) auto-execute with tenant RBAC; write tools (`create_support_ticket`) carry `requires_approval=True`.
+* **Bounded ReAct Loop (`react_agent.py`)**: Structured JSON actions (`AgentDecision`) with a hard `max_steps` budget (`budget_exhausted` cutoff) to prevent infinite loops.
+* **HITL Approval Gates (`POST /agent/run`, `POST /agent/approve/{run_id}`)**: High-risk tools pause execution (`pending_approval`) and persist tenant-isolated run state until human approval.
+
+```mermaid
+flowchart LR
+    GOAL["Goal"] --> STEP{"step < max_steps?"}
+    STEP -->|No| STOP["budget_exhausted"]
+    STEP -->|Yes| DEC["AgentDecision JSON"]
+    DEC -->|final_answer| DONE["completed"]
+    DEC -->|tool_call| RISK{"requires_approval?"}
+    RISK -->|No| EXEC["Run Tool + Observe"] --> STEP
+    RISK -->|Yes| PAUSE["pending_approval"] --> HUM{"Approve?"}
+    HUM -->|Yes| EXEC
+    HUM -->|No| REJ["rejected"]
+```
+
+**3 Production Failure Modes (Agentic Execution):**
+1. **Unbounded Loops**: Without `max_steps`, a failing tool causes 100+ retries and runaway LLM bills.
+2. **Unattended Write Side Effects**: Letting an agent create tickets, delete rows, or send emails without HITL gates turns prompt mistakes into real outages.
+3. **Cross-Tenant Approval IDOR**: Failing to bind `run_id` to `tenant_id` lets Tenant B approve or inspect Tenant A's paused agent runs.
+
+---
+
+### 17. Stage 13: Caching, Async Queues & Load Profiling (`app/perf/`, `scripts/load_test.py`)
+* **Tenant + RBAC-Scoped TTL/LRU Cache (`perf/cache.py`)**: Keys cached `/rag/chat` answers on `(tenant_id, sorted(allowed_access_levels), normalized_question, top_k, strict_grounding)`. Cache hits return in `<1ms` at `\$0.00` cost.
+* **Per-Tenant Cache Invalidation**: Whenever a tenant ingests a new document (`/ingest` or `/ingest/async`), `invalidate_tenant(tenant_id)` evicts all cached answers for that tenant so stale answers are never served.
+* **Async Background Ingestion Queue (`POST /ingest/async` -> `202 Accepted`)**: Returns `job_id` immediately in `<5ms`, runs chunking + batch embedding + DB persistence in the background, and exposes IDOR-safe polling at `GET /ingest/jobs/{job_id}`.
+* **Percentile Bottleneck Profiling (`scripts/load_test.py`)**: Measures **RPS, p50, p95, p99** rather than misleading averages (e.g., 95 fast requests at 100ms + 5 slow requests at 10s have mean 595ms, but p99 exposes the 10s tail).
+
+```mermaid
+flowchart TD
+    Q["POST /rag/chat"] --> KEY["Build Cache Key:\n(tenant_id, role_levels, query, top_k)"]
+    KEY --> HIT{"Cache Hit?"}
+    HIT -->|Yes| FAST["Return in <1ms\n$0.00 LLM cost, cache_hit=true"]
+    HIT -->|No| RAG["Hybrid Search + LLM"]
+    RAG --> STORE["Save in TTL Cache"] --> OUT["Return Answer"]
+
+    UP["POST /ingest/async"] --> JOB["Create job_id\nReturn 202 Accepted"]
+    JOB --> BG["Background Worker\nChunk -> Batch Embed -> DB"]
+    BG --> INV["Invalidate Tenant Cache\nMark Job completed"]
+```
+
+**3 Production Failure Modes (Performance & Caching):**
+1. **Cross-Tenant / RBAC Cache Poisoning**: Keying cache on `question` alone lets a `viewer` receive an `admin`'s cached confidential answer.
+2. **Stale Cache After Document Updates**: Without `invalidate_tenant()` on new ingests, users keep receiving outdated answers for hours.
+3. **Synchronous Upload Timeouts**: Blocking HTTP workers on 200-page PDFs causes `504 Gateway Timeout` — always offload heavy ingestion to `202 Accepted` background jobs.
+
+**Expected Senior AI Engineer Interview Q&As (Stage 13):**
+* **Q: What security bug can caching introduce in multi-tenant RBAC RAG?**
+  > *A: Keying the cache only by query text leaks `confidential` answers cached by an `admin` to a `viewer` asking the same question. Always include `tenant_id` and `allowed_access_levels` in the cache key.*
+* **Q: Why return `202 Accepted` for large document ingestion instead of `200 OK`?**
+  > *A: Chunking + embedding + indexing large files can exceed load-balancer timeouts (30-60s). `202 Accepted` decouples upload receipt from background processing and lets clients poll `GET /ingest/jobs/{job_id}`.*
+* **Q: Why optimize for p95/p99 instead of average latency?**
+  > *A: Averages hide tail spikes caused by DB pool exhaustion, lock contention, or upstream retries. p95/p99 tells you what your worst 1-5% of users actually experience.*
+
+---
+
+### 18. Stage 14: Production Dockerization, Cloud Deployment & Master Interview Playbook
+* **Multi-Stage Non-Root `Dockerfile`**: Compiles dependencies in a builder stage and copies only runtime packages into a slim `python:3.12-slim` image running as non-root `appuser`.
+* **`.dockerignore` Secret Hygiene**: Prevents `.env`, `*.db`, `.git`, and caches from ever being baked into container images.
+* **Liveness (`/health`) vs Readiness (`/ready`) Probes**: `/health` confirms the process is alive; `/ready` verifies `SELECT 1` on PostgreSQL and initialized `llm_client` (`503` if unready).
+* **Full Cloud Stack (`docker-compose.yml`)**: `api` + `pgvector/pgvector:pg16` + `redis:7-alpine` with healthcheck-ordered startup:
+  ```bash
+  docker compose up --build
+  ```
+
+```mermaid
+flowchart LR
+    USER["Users / Clients"] --> LB["Load Balancer\nPolls GET /ready"]
+    LB --> API["FastAPI Containers\n(non-root appuser)"]
+    API --> REDIS[("Redis 7\nRate Limit + Cache")]
+    API --> PG[("PostgreSQL 16 + pgvector\nConversations, Chunks, Vectors")]
+    API --> LLM["Gemini / OpenAI API"]
+```
+
+**3 Production Failure Modes (Deployment):**
+1. **No `.dockerignore`**: Baking `.env` or local SQLite DBs into an image leaks production secrets into container registries.
+2. **Running as `root` in Docker**: Any RCE vulnerability in a dependency grants root access inside the container.
+3. **Missing `/ready` Probe**: Load balancers route live user requests to a booting pod before `alembic upgrade head` or `llm_client` initialization finishes.
+
+---
+
+### 🎓 Master Senior AI Engineer Interview Playbook (Stages 1–14)
+
+| Topic | The 1-Sentence Senior Answer |
+|-------|------------------------------|
+| **LLM Abstraction** | Hide vendors behind `BaseLLMClient` + `BaseEmbedder` so model retirements or outages are a 1-file config swap. |
+| **Chunking** | Recursive character splitting (`1000` chars, `200` overlap) preserves sentence/paragraph boundaries without cutting mid-thought. |
+| **Hybrid Search** | Combine Vector (semantic) + BM25 (exact error codes/SKUs) using **RRF ($k=60$)** to avoid brittle score normalization. |
+| **Multi-Tenancy & RBAC** | Filter `WHERE tenant_id = ? AND access_level IN ?` **inside SQL before ranking**, never post-filter in Python. |
+| **Grounding & Guardrails** | Block injection pre-LLM, short-circuit on 0 chunks (`$0`), verify `[N]` citations post-LLM, and redact PII. |
+| **Evals & CI** | Decouple Retrieval (`Recall@K`, `MRR`) from Safety (`Guardrail Pass Rate`) in a CI regression gate (`$0` mocked PRs). |
+| **Observability** | Propagate `X-Request-ID`, wrap every pipeline stage in `trace.span()`, and track per-tenant token + USD spend. |
+| **Agentic RAG** | Bound ReAct loops with `max_steps`, validate decisions with Pydantic, and pause write tools behind HITL `/agent/approve/{id}`. |
+| **Perf & Caching** | Key cache on `(tenant_id, allowed_access_levels, query, top_k)`, invalidate per tenant on ingest, and offload heavy uploads to `202 Accepted`. |
 
 ---
 

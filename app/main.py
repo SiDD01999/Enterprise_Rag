@@ -1,11 +1,14 @@
 import json
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, List, Union
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -44,7 +47,9 @@ from app.generation.prompt_builder import (
     SENTIMENT_EXTRACTION_TEMPLATE,
 )
 from app.logger import log_event, setup_logger
+from app.agents.router import router as agents_router
 from app.ingestion.router import router as ingestion_router
+from app.observability.router import router as observability_router
 from app.retrieval.router import router as retrieval_router
 
 # Load environment variables
@@ -93,8 +98,53 @@ app = FastAPI(
 )
 
 # Mount domain routers
+app.include_router(agents_router)
 app.include_router(ingestion_router)
+app.include_router(observability_router)
 app.include_router(retrieval_router)
+
+
+@app.middleware("http")
+async def request_tracing_middleware(request: Request, call_next):
+    """Propagates or generates X-Request-ID and emits total trace duration headers."""
+    trace_id = request.headers.get("X-Request-ID") or f"req-{uuid.uuid4().hex[:12]}"
+    request.state.trace_id = trace_id
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = round((time.perf_counter() - start) * 1000, 2)
+    response.headers["X-Request-ID"] = trace_id
+    response.headers["X-Trace-Duration-Ms"] = str(duration_ms)
+    return response
+
+
+@app.get("/health", tags=["Health"], summary="Kubernetes liveness probe")
+async def health_check():
+    """Liveness probe: confirms the FastAPI process is running and responsive."""
+    return {"status": "alive", "version": app.version}
+
+
+@app.get("/ready", tags=["Health"], summary="Kubernetes readiness probe")
+async def readiness_check(db: AsyncSession = Depends(get_db)):
+    """Readiness probe: verifies DB connectivity and LLM client initialization."""
+    try:
+        await db.execute(text("SELECT 1"))
+    except Exception as exc:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "database": "error", "detail": str(exc)},
+        )
+
+    if llm_client is None:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "llm_client": "not_initialized"},
+        )
+
+    return {
+        "status": "ready",
+        "database": "ok",
+        "llm_client": llm_client.__class__.__name__,
+    }
 
 
 @app.exception_handler(HTTPException)

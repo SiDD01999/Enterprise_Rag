@@ -16,12 +16,14 @@ DESIGN NOTE ON ASYNC SESSION SAFETY:
   the shared request session (fast, deterministic, zero session-state corruption).
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ingestion.embedder import BaseEmbedder
+from app.observability.tracer import RequestTrace
 from app.retrieval.keyword_search import keyword_search
 from app.retrieval.vector_search import ScoredChunk, vector_search
 
@@ -96,6 +98,7 @@ async def hybrid_search(
     candidate_k: int = 20,
     document_id: Optional[str] = None,
     allowed_access_levels: Optional[Sequence[str]] = None,
+    trace: Optional[RequestTrace] = None,
 ) -> List[HybridChunkResult]:
     """
     Executes end-to-end hybrid retrieval for a tenant:
@@ -104,24 +107,31 @@ async def hybrid_search(
       3. Run tenant-scoped & RBAC-scoped BM25 keyword search (candidate_k)
       4. Fuse both lists via RRF (k=60) and return top_k
     """
-    query_embedding = await embedder.embed(query)
+    def _span(name: str):
+        return trace.span(name) if trace is not None else nullcontext()
 
-    vec_results = await vector_search(
-        db=db,
-        tenant_id=tenant_id,
-        query_embedding=query_embedding,
-        top_k=candidate_k,
-        document_id=document_id,
-        allowed_access_levels=allowed_access_levels,
-    )
-    kw_results = await keyword_search(
-        db=db,
-        tenant_id=tenant_id,
-        query=query,
-        top_k=candidate_k,
-        document_id=document_id,
-        allowed_access_levels=allowed_access_levels,
-    )
+    with _span("retrieval.embed"):
+        query_embedding = await embedder.embed(query)
+
+    with _span("retrieval.vector"):
+        vec_results = await vector_search(
+            db=db,
+            tenant_id=tenant_id,
+            query_embedding=query_embedding,
+            top_k=candidate_k,
+            document_id=document_id,
+            allowed_access_levels=allowed_access_levels,
+        )
+
+    with _span("retrieval.bm25"):
+        kw_results = await keyword_search(
+            db=db,
+            tenant_id=tenant_id,
+            query=query,
+            top_k=candidate_k,
+            document_id=document_id,
+            allowed_access_levels=allowed_access_levels,
+        )
 
     return reciprocal_rank_fusion(
         vector_results=vec_results,

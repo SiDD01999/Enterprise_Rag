@@ -1,0 +1,22 @@
+# Secrets & local state (NEVER bake into Docker image)
+.env
+*.local
+*.db
+*.sqlite
+*.sqlite3
+
+# Git & CI
+.git
+.github
+
+# Python caches & tests
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+tests/
+evals/
+scripts/
+app/services/
+README.md

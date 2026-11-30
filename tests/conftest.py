@@ -15,6 +15,10 @@ from app.main import app
 import app.main as main_module
 from app.generation.llm_client import BaseLLMClient, LLMResult
 from app.auth.rate_limiter import rate_limiter
+from app.agents.react_agent import agent_store
+from app.observability.tracer import usage_tracker
+from app.perf.cache import response_cache
+from app.perf.queue import job_manager
 from app.ingestion.embedder import MockEmbedder
 from app.ingestion.router import get_embedder_dep
 
@@ -46,12 +50,14 @@ class ConfigurableMockLLM(BaseLLMClient):
         raise_on_generate: Optional[Exception] = None,
         raise_on_stream: Optional[Exception] = None,
         raise_on_structured: Optional[Exception] = None,
+        structured_responses: Optional[List[Dict]] = None,
     ):
         self.default_response = default_response
         self.stream_chunks = stream_chunks or ["Chunk1 ", "Chunk2 ", "Chunk3"]
         self.raise_on_generate = raise_on_generate
         self.raise_on_stream = raise_on_stream
         self.raise_on_structured = raise_on_structured
+        self.structured_responses: List[Dict] = list(structured_responses or [])
         self.call_count = 0
         self.last_prompt = ""
         self.last_system_prompt = None
@@ -101,12 +107,15 @@ class ConfigurableMockLLM(BaseLLMClient):
         if self.raise_on_structured:
             raise self.raise_on_structured
 
-        sample_payload = {
-            "sentiment": "positive",
-            "confidence_score": 0.98,
-            "summary": "Mocked test summary",
-            "key_points": ["Key reason 1", "Key reason 2"],
-        }
+        if self.structured_responses:
+            sample_payload = self.structured_responses.pop(0)
+        else:
+            sample_payload = {
+                "sentiment": "positive",
+                "confidence_score": 0.98,
+                "summary": "Mocked test summary",
+                "key_points": ["Key reason 1", "Key reason 2"],
+            }
         validated = response_model.model_validate(sample_payload)
         result = LLMResult(
             text=validated.model_dump_json(),
@@ -132,10 +141,18 @@ async def setup_test_db():
 
 @pytest.fixture(autouse=True)
 async def auto_reset_rate_limiter():
-    """Ensures a clean rate limiter state before every test."""
+    """Ensures clean rate limiter, usage tracker, agent store, cache, and job queue state."""
     await rate_limiter.reset()
+    await usage_tracker.reset()
+    await agent_store.reset()
+    await response_cache.reset()
+    await job_manager.reset()
     yield
     await rate_limiter.reset()
+    await usage_tracker.reset()
+    await agent_store.reset()
+    await response_cache.reset()
+    await job_manager.reset()
 
 
 @pytest.fixture
